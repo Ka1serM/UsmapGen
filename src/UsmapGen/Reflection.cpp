@@ -1177,6 +1177,40 @@ std::optional<std::size_t> Reflection::findIntrinsicSuper(const std::size_t inde
         if (candidate && *candidate != index && !std::ranges::contains(supers, *candidate))
             supers.push_back(*candidate);
     }
+    if (supers.size() > 1) {
+        auto getSuper = [&](const std::size_t cls) -> std::optional<std::size_t> {
+            if (cls < schema.structs.size()) {
+                if (!schema.structs[cls].super)
+                    return std::nullopt;
+                for (std::size_t i = 0; i < classes.size(); i++) {
+                    if (classes[i].name == schema.structs[cls].super)
+                        return i;
+                }
+                return std::nullopt;
+            }
+            if (classes[cls].params != 0) {
+                const std::uint64_t first = image.read<std::uint64_t>(image.read<std::uint64_t>(classes[cls].params + layout->classDependencies));
+                return findClass(first);
+            }
+            return std::nullopt;
+        };
+        auto isAncestor = [&](const std::size_t ancestor, std::size_t descendant) -> bool {
+            for (int depth = 0; depth < 32; depth++) {
+                const std::optional<std::size_t> parent = getSuper(descendant);
+                if (!parent || *parent == descendant)
+                    return false;
+                if (*parent == ancestor)
+                    return true;
+                descendant = *parent;
+            }
+            return false;
+        };
+        std::erase_if(supers, [&](const std::size_t candidate) {
+            return std::ranges::any_of(supers, [&](const std::size_t other) {
+                return other != candidate && isAncestor(candidate, other);
+            });
+        });
+    }
     if (supers.size() != 1) {
         image.fail(std::format("The inlined intrinsic class {} links to {} super classes.", info.registeredName, supers.size()));
         return std::nullopt;
