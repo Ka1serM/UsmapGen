@@ -436,9 +436,10 @@ Code::Code(Image& image) : image(image) {
 }
 
 bool Code::decode(const std::uint64_t address) {
-    const std::uint64_t codeEnd = image.getCode().address + image.getCode().virtualSize;
-    if (!image.isCode(address))
+    const Section* section = image.instructionSection(address);
+    if (!section)
         return false;
+    const std::uint64_t codeEnd = section->address + std::min(section->fileSize, section->virtualSize);
     std::byte bytes[ZYDIS_MAX_INSTRUCTION_LENGTH];
     const std::size_t length = std::size_t(std::min<std::uint64_t>(sizeof(bytes), codeEnd - address));
     image.read(address, std::span(bytes, length));
@@ -448,7 +449,7 @@ bool Code::decode(const std::uint64_t address) {
 std::optional<std::uint64_t> Code::branchTarget(const std::uint64_t address) const {
     ZyanU64 target = 0;
     if (instruction.operand_count_visible == 0 || operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
-        !ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction, &operands[0], address, &target)) || !image.isCode(target))
+        !ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction, &operands[0], address, &target)) || !image.instructionSection(target))
         return std::nullopt;
     return target;
 }

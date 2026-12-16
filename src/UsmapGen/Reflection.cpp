@@ -77,6 +77,13 @@ struct TypeRecord {
 
 enum class ParamsKind : std::uint8_t { Struct, Enum, Class, Package };
 
+struct BatchType {
+    std::uint64_t registrar;
+    std::uint64_t name;
+    std::uint64_t package;
+    ParamsKind kind;
+};
+
 struct ClassInfo {
     std::uint32_t name;
     std::uint64_t params;
@@ -220,6 +227,7 @@ private:
     bool collectBatches(std::span<const std::uint64_t> initializers);
     void collectSingles(std::span<const std::uint64_t> initializers);
     void collectDeferredStructs(std::span<const std::uint64_t> initializers);
+    void recoverRedirectedTypes(bool redirectedInitializers);
     void readEngine5Records(std::span<const Batch> batches);
     void classifySingles();
     void collectPackageTypes();
@@ -239,7 +247,7 @@ private:
     std::optional<Call> findClassBody(std::uint64_t function, std::string_view name, int depth);
     std::optional<ClassBodySignature> findClassBodySignature();
     std::optional<std::uint64_t> findIntrinsicConstruct(std::uint64_t function, std::uint64_t getter, int depth);
-    std::optional<std::size_t> findIntrinsicSuper(std::size_t index, std::optional<ClassBodySignature>& signature);
+    std::vector<std::size_t> findIntrinsicSupers(std::size_t index, std::optional<ClassBodySignature>& signature);
     std::optional<std::size_t> findClassOfBody(std::uint64_t getter, const ClassBodySignature& signature);
 
     std::uint32_t readPropertyCount(std::uint64_t at, bool count16);
@@ -273,12 +281,14 @@ private:
     bool backward = true;
 
     std::vector<ClassRecord> classRecords;
+    std::vector<BatchType> batchTypes;
     std::vector<SingleType> singleTypes;
     std::vector<std::uint64_t> registeredStructs;
     std::unordered_set<std::uint64_t> storedFunctions;
     std::vector<std::uint64_t> registeredEnums;
     std::vector<ClassInfo> classes;
     std::unordered_map<std::uint64_t, std::size_t> classOfFunction;
+    std::unordered_map<std::uint64_t, std::size_t> classOfParams;
     std::vector<std::string> packages;
     std::unordered_map<std::uint64_t, std::uint32_t> packageOfParams;
     std::vector<std::uint64_t> structQueue;
@@ -351,6 +361,20 @@ std::vector<std::uint64_t> Reflection::findInitializersInReadOnlyData() {
     return {};
 }
 
+void scanPointers(Image& image, const Section& section, auto visit) {
+    const auto end = section.address + std::min(section.fileSize, section.virtualSize);
+    std::vector<std::uint64_t> slots(scannedSlots);
+
+    for (auto address = section.address; address + 8 <= end; address += slots.size() * 8) {
+        auto values = std::span(slots).first(std::min<std::uint64_t>(slots.size(), (end - address) / 8));
+        image.read(address, std::as_writable_bytes(values));
+
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            visit(address + 8 * i, values[i], end);
+        }
+    }
+}
+
 //! A memory dump of a protected executable can lack the base relocations; .CRT$XCU then is the longest run of code pointers in .rdata, with zeros between CRT sections.
 std::vector<std::uint64_t> Reflection::findInitializersWithoutRelocations() {
     struct Run {
@@ -358,34 +382,32 @@ std::vector<std::uint64_t> Reflection::findInitializersWithoutRelocations() {
         std::uint64_t last = 0;
         std::size_t count = 0;
     };
-    const Section& section = image.getReadOnlyData();
-    const std::uint64_t end = section.address + section.virtualSize;
     Run run;
     Run longest;
-    std::vector<std::uint64_t> slots(scannedSlots);
-    for (std::uint64_t address = section.address; address + 8 <= end; address += slots.size() * 8) {
-        const std::span<std::uint64_t> values = std::span(slots).first(static_cast<std::size_t>(std::min<std::uint64_t>(slots.size(), (end - address) / 8)));
-        image.read(address, std::as_writable_bytes(values));
-        for (std::size_t i = 0; i < values.size(); i++) {
-            const std::uint64_t slot = address + 8 * i;
-            if (image.isCode(values[i])) {
-                if (run.count == 0)
-                    run.first = slot;
-                run.last = slot;
-                run.count++;
-            } else if (values[i] != 0 || slot - run.last >= maxPointerGap) {
-                if (run.count > longest.count)
-                    longest = run;
-                run = {};
-            }
+
+    scanPointers(image, image.getReadOnlyData(), [&](auto slot, auto value, auto) {
+        if (image.isCode(value)) {
+            if (!run.count)
+                run.first = slot;
+
+            run.last = slot;
+            ++run.count;
+        } else if (value || slot - run.last >= maxPointerGap) {
+            if (run.count > longest.count)
+                longest = run;
+
+            run = {};
         }
-    }
+    });
+
     if (run.count > longest.count)
         longest = run;
+
     if (longest.count == 0) {
         image.fail("The executable has no table of C++ dynamic initializers.");
         return {};
     }
+
     std::vector<std::uint64_t> table((longest.last - longest.first) / 8 + 1);
     image.read(longest.first, std::as_writable_bytes(std::span(table)));
     std::erase(table, 0);
@@ -475,9 +497,11 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
     const auto findStructStride = [&]() -> std::uint8_t {
         for (const std::uint8_t stride : structRecordStrides) {
             const bool valid = std::ranges::all_of(batches, [&](const Batch& batch) {
-                for (std::uint64_t i = 0; i < batch.counts[1]; i++)
+                for (std::uint64_t i = 0; i < batch.counts[1]; i++) {
                     if (!isWideName(image.read<std::uint64_t>(batch.arrays[1] + i * stride + recordName)))
                         return false;
+                }
+
                 return true;
             });
             if (valid)
@@ -498,15 +522,28 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
             const std::uint64_t getter = classLayout->name == recordName ? image.read<std::uint64_t>(record + 8) : construct;
             classRecords.push_back({construct, getter, image.read<std::uint64_t>(record + classLayout->name)});
         }
-        for (std::uint64_t i = 0; i < batch.counts[1]; i++)
-            registeredStructs.push_back(image.read<std::uint64_t>(batch.arrays[1] + i * structStride));
+
+        for (std::uint64_t i = 0; i < batch.counts[1]; i++) {
+            const auto record = batch.arrays[1] + i * structStride;
+            registeredStructs.push_back(image.read<std::uint64_t>(record));
+            batchTypes.push_back({
+                registeredStructs.back(), image.read<std::uint64_t>(record + recordName),
+                batch.package, ParamsKind::Struct
+            });
+        }
+
         for (std::uint64_t i = 0; i < batch.counts[2]; i++) {
             const std::uint64_t record = batch.arrays[2] + i * enumRecordStride;
             if (!isWideName(image.read<std::uint64_t>(record + enumRecordName))) {
                 image.fail(std::format("The enum registration record at {:#x} has no name.", record));
                 return;
             }
+
             registeredEnums.push_back(image.read<std::uint64_t>(record));
+            batchTypes.push_back({
+                registeredEnums.back(), image.read<std::uint64_t>(record + enumRecordName),
+                batch.package, ParamsKind::Enum
+            });
         }
     }
 }
@@ -655,6 +692,94 @@ void Reflection::collectDeferredStructs(std::span<const std::uint64_t> initializ
             if (candidates.size() == 1 && tables.size() == 1 && seen.insert(construct).second)
                 registeredStructs.push_back(construct);
         }
+    }
+}
+
+void Reflection::recoverRedirectedTypes(const bool redirectedInitializers) {
+    struct Missing {
+        std::uint64_t key;
+        ParamsKind kind;
+        std::string package;
+        std::uint64_t match = 0;
+        bool ambiguous = false;
+    };
+
+    const auto staysInCode = [&](std::uint64_t callee) {
+        return image.isCode(code.followThunks(callee));
+    };
+
+    std::unordered_multimap<std::string, Missing> missing;
+    for (const auto& record : batchTypes) {
+        const auto target = code.followThunks(record.registrar);
+        if (findParams(record.registrar, record.kind))
+            continue;
+
+        if (image.isCode(target) && std::ranges::all_of(code.findReferences(target).code, staysInCode))
+            continue;
+
+        missing.emplace(image.readUtf16(record.name), Missing{
+            target << 2 | std::uint64_t(record.kind),
+            record.kind,
+            image.readUtf16(record.package)
+        });
+    }
+
+    if (missing.empty() && !redirectedInitializers)
+        return;
+
+    static_assert(recordName == enumName && enumName == structOps);
+
+    const auto inspect = [&](std::uint64_t params, std::uint64_t function, std::uint64_t end) {
+        if (!image.isCode(function) || params + 0x40 > end)
+            return;
+
+        const auto second = image.read<std::uint64_t>(params + 8);
+        if (second && !image.isCode(second))
+            return;
+
+        const auto name = image.read<std::uint64_t>(params + recordName);
+        if (redirectedInitializers && second &&
+            image.isWritableData(image.read<std::uint64_t>(params + 24)) &&
+            !image.read<std::uint64_t>(params + 32) &&
+            isWideName(name) && deferredName(image, name, true)) {
+            const auto table = findParams(function, ParamsKind::Class);
+            if (table && image.read<std::uint64_t>(table) == second)
+                classRecords.push_back({function, second, name});
+        }
+
+        if (missing.empty())
+            return;
+
+        const auto kind = image.isReadOnlyData(name) ? ParamsKind::Enum : ParamsKind::Struct;
+        const auto nameAddress = kind == ParamsKind::Enum ? name : image.read<std::uint64_t>(params + structName);
+        const auto typeName = deferredName(image, nameAddress, false);
+        if (!typeName)
+            return;
+
+        auto [it, last] = missing.equal_range(*typeName);
+        if (it == last || !isParams(params, kind))
+            return;
+
+        const auto package = findParams(function, ParamsKind::Package);
+        if (!package)
+            return;
+
+        const auto packageName = image.readUtf8(image.read<std::uint64_t>(package));
+        for (; it != last; ++it) {
+            auto& entry = it->second;
+            if (entry.kind == kind && entry.package == packageName) {
+                entry.ambiguous = entry.match != 0;
+                entry.match = params;
+            }
+        }
+    };
+
+    scanPointers(image, image.getReadOnlyData(), inspect);
+    scanPointers(image, image.getData(), inspect);
+
+    for (const auto& [name, entry] : missing) {
+        if (!entry.ambiguous && entry.match)
+            paramsOfFunction[entry.key] = entry.match;
     }
 }
 
@@ -1095,14 +1220,20 @@ void Reflection::collectClasses() {
         classOfFunction.emplace(code.followThunks(record.getter), classes.size());
         classes.push_back({name, params, construct, record.getter, std::move(registeredName)});
     }
+
     //! An intrinsic class can inline the Z_Construct of its super, whose parameters start with the StaticClass of the super.
     for (std::size_t index = 0; index < classes.size(); index++) {
         ClassInfo& info = classes[index];
         if (info.params == 0)
             continue;
+
         const std::optional<std::size_t> owner = findClass(image.read<std::uint64_t>(info.params));
-        if (owner && *owner != index)
+        if (owner == index) {
+            classOfParams.emplace(info.params, index);
+        }
+        else if (owner) {
             info.params = 0;
+        }
     }
 }
 
@@ -1148,40 +1279,54 @@ std::optional<ClassBodySignature> Reflection::findClassBodySignature() {
 }
 
 //! UE 4 inlines GetPrivateStaticClassBody in CoreUObject, where NotifyRegistrationEvent takes its package and name; IMPLEMENT_INTRINSIC_CLASS constructs the super before it calls StaticClass.
-std::optional<std::size_t> Reflection::findIntrinsicSuper(const std::size_t index, std::optional<ClassBodySignature>& signature) {
+std::vector<std::size_t> Reflection::findIntrinsicSupers(const std::size_t index, std::optional<ClassBodySignature>& signature) {
     const ClassInfo& info = classes[index];
     const std::optional<Call> body = findClassBody(code.followThunks(info.getter), bodyNameOf(info.registeredName), 0);
+
     if (body && !signature)
         signature = findClassBodySignature();
-    if (body && !signature) {
-        image.fail("No class shows GetPrivateStaticClassBody and the position of its super class.");
-        return std::nullopt;
-    }
-    if (body && body->target == signature->function) {
+
+    if (body && signature && body->target == signature->function) {
         const std::uint64_t superGetter = body->getConstant(signature->superArgument).value_or(0);
         std::optional<std::size_t> super = findClass(superGetter);
         if (!super)
             super = findClassOfBody(superGetter, *signature);
-        if (!super)
+
+        if (!super) {
             image.fail(std::format("The super class function {:#x} of {} belongs to no registered class.", superGetter, info.registeredName));
-        return super;
+            return {};
+        }
+
+        return {*super};
     }
-    const std::optional<std::uint64_t> construct = findIntrinsicConstruct(code.followThunks(info.construct), code.followThunks(info.getter), 0);
+
+    const auto construct = findIntrinsicConstruct(info.construct, code.followThunks(info.getter), 0);
     if (!construct) {
         image.fail(std::format("The Z_Construct function of the inlined intrinsic class {} does not call its StaticClass.", info.registeredName));
-        return std::nullopt;
+        return {};
     }
+
     std::vector<std::size_t> supers;
-    for (const std::uint64_t callee : code.findReferences(*construct).code) {
-        const std::optional<std::size_t> candidate = findClass(callee);
-        if (candidate && *candidate != index && !std::ranges::contains(supers, *candidate))
-            supers.push_back(*candidate);
+    const auto add = [&](std::size_t candidate) {
+        if (candidate != index && !std::ranges::contains(supers, candidate))
+            supers.push_back(candidate);
+    };
+
+    for (const auto callee : code.findReferences(*construct).code) {
+        if (const auto candidate = findClass(callee))
+            add(*candidate);
     }
-    if (supers.size() != 1) {
-        image.fail(std::format("The inlined intrinsic class {} links to {} super classes.", info.registeredName, supers.size()));
-        return std::nullopt;
+
+    for (const Call& call : code.findCalls(*construct)) {
+        const auto it = classOfParams.find(call.getConstant(1).value_or(0));
+        if (it != classOfParams.end())
+            add(it->second);
     }
-    return supers[0];
+
+    if (supers.empty())
+        image.fail(std::format("The inlined intrinsic class {} has no super class.", info.registeredName));
+
+    return supers;
 }
 
 //! A class can have a second StaticClass function, and both pass the same UClass* storage to GetPrivateStaticClassBody.
@@ -1207,40 +1352,87 @@ std::optional<std::size_t> Reflection::findClassOfBody(const std::uint64_t gette
 }
 
 std::optional<std::uint64_t> Reflection::findIntrinsicConstruct(const std::uint64_t function, const std::uint64_t getter, const int depth) {
-    const std::vector<std::uint64_t> callees(std::from_range, code.findReferences(function).code | std::views::transform([&](std::uint64_t callee) { return code.followThunks(callee); }));
+    if (function == getter)
+        return function;
+
+    const auto follow = [&](std::uint64_t callee) { return code.followThunks(callee); };
+    const std::vector<std::uint64_t> callees(std::from_range, code.findReferences(function).code | std::views::transform(follow));
+
     if (std::ranges::contains(callees, getter))
         return function;
+
     if (depth == maxGetterDepth)
         return std::nullopt;
-    for (const std::uint64_t callee : callees)
+
+    for (const std::uint64_t callee : callees) {
         if (const std::optional<std::uint64_t> construct = findIntrinsicConstruct(callee, getter, depth + 1))
             return construct;
+    }
+
     return std::nullopt;
+}
+
+void removeAncestors(std::vector<std::size_t>& candidates, const std::vector<std::vector<std::size_t>>& supers) {
+    std::unordered_set<std::size_t> ancestors;
+    auto pending = candidates;
+
+    while (!pending.empty()) {
+        const auto child = pending.back();
+        pending.pop_back();
+
+        for (const auto parent : supers[child]) {
+            if (parent != child && ancestors.insert(parent).second)
+                pending.push_back(parent);
+        }
+    }
+
+    std::erase_if(candidates, [&](auto candidate) { return ancestors.contains(candidate); });
 }
 
 //! FClassParams lists the super class first among the dependencies; an intrinsic class, such as UClass, has no parameters and names its super in StaticClass.
 void Reflection::readClasses() {
     std::optional<ClassBodySignature> signature;
+    std::vector<std::vector<std::size_t>> supers(classes.size());
+
     for (std::size_t index = 0; index < classes.size() && !image.getError(); index++) {
         const ClassInfo& info = classes[index];
         Struct entry{.name = info.name};
-        std::optional<std::size_t> super;
+
         if (info.params != 0) {
             const std::uint64_t first = image.read<std::uint64_t>(image.read<std::uint64_t>(info.params + layout->classDependencies));
-            super = findClass(first);
-            if (!super && findParams(code.followThunks(first), ParamsKind::Package) == 0) {
+            if (const auto super = findClass(first))
+                supers[index].push_back(*super);
+            else if (findParams(code.followThunks(first), ParamsKind::Package) == 0) {
                 image.fail(std::format("The first dependency of {} at {:#x} is no registered class and no package.", info.registeredName, first));
                 return;
             }
+
             readProperties(image.read<std::uint64_t>(info.params + layout->classProperties), readClassPropertyCount(info.params), info.registeredName, entry);
         } else {
-            super = findIntrinsicSuper(index, signature);
-            if (image.getError())
-                return;
+            supers[index] = findIntrinsicSupers(index, signature);
         }
-        if (super && *super != index)
-            entry.super = classes[*super].name;
+
         schema.structs.push_back(entry);
+    }
+
+    if (image.getError())
+        return;
+
+    for (std::size_t index = 0; index < classes.size(); ++index) {
+        auto& candidates = supers[index];
+        if (candidates.empty())
+            continue;
+
+        if (candidates.size() > 1)
+            removeAncestors(candidates, supers);
+
+        if (candidates.size() != 1) {
+            image.fail(std::format("The inlined intrinsic class {} has no unique super class.", classes[index].registeredName));
+            return;
+        }
+
+        if (candidates.front() != index)
+            schema.structs[index].super = classes[candidates.front()].name;
     }
 }
 
@@ -1302,27 +1494,57 @@ void Reflection::readEnum(const TypeRecord& record) {
 }
 
 std::expected<Schema, Error> Reflection::read() {
-    const std::vector<std::uint64_t> initializers = findInitializers();
+    std::vector<std::uint64_t> initializers = findInitializers();
+    const bool additionalCode = image.hasAdditionalCode();
+    bool redirectedInitializers = false;
+
+    if (additionalCode) {
+        for (auto& initializer : initializers) {
+            if (image.read<std::uint8_t>(initializer) != 0xE9)
+                continue;
+
+            const auto target = code.followThunks(initializer);
+            if (!image.isCode(target)) {
+                redirectedInitializers = true;
+                initializer = target;
+            }
+        }
+    }
+
     if (image.getError())
         return std::unexpected(*image.getError());
+
     runInitializers(initializers);
     engine5 = collectBatches(initializers);
     collectSingles(initializers);
-    for (const auto [registrar, name] : singleTypes)
+
+    for (const auto [registrar, name] : singleTypes) {
         if (findParams(registrar, ParamsKind::Struct) != 0)
             registeredStructs.push_back(registrar);
+    }
+
     if (image.getError())
         return std::unexpected(*image.getError());
+
     detectLayout();
+
     if (image.getError())
         return std::unexpected(*image.getError());
+
     collectDeferredStructs(initializers);
     classifySingles();
+
     if (image.getError())
         return std::unexpected(*image.getError());
+
     if (classRecords.empty())
         return std::unexpected(Error{"The executable registers no reflected classes."});
+
+    if (engine5 && additionalCode)
+        recoverRedirectedTypes(redirectedInitializers);
+
     collectClasses();
+
     for (const std::uint64_t registrar : registeredStructs) {
         const std::uint64_t params = findParams(registrar, ParamsKind::Struct);
         if (params == 0 && !image.getError())
@@ -1345,10 +1567,15 @@ std::expected<Schema, Error> Reflection::read() {
     if (image.getError())
         return std::unexpected(*image.getError());
     readClasses();
-    for (std::size_t i = 0; i < structQueue.size() && !image.getError(); i++)
+
+    for (std::size_t i = 0; i < structQueue.size() && !image.getError(); i++) {
         readStruct(structQueue[i]);
-    for (std::size_t i = 0; i < enumQueue.size() && !image.getError(); i++)
+    }
+
+    for (std::size_t i = 0; i < enumQueue.size() && !image.getError(); i++) {
         readEnum(enumQueue[i]);
+    }
+
     if (image.getError())
         return std::unexpected(*image.getError());
     if (std::expected<Versioning, std::string> versioning = readVersioning(image, code, initializers, schema.buildVersion, schema.warnings))

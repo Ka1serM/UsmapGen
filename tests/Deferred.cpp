@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "UsmapGen/Reflection.h"
 #include "UsmapGen/UsmapGen.h"
 
 namespace {
@@ -238,6 +239,62 @@ void run(Fixture& fixture, bool present, const char* label) {
 int main() {
     Fixture good;
     run(good, true, "inlined deferred registration is discovered");
+    Fixture shared;
+    constexpr std::uint32_t child = 0x1E00;
+    shared.text(0x3800, u"UFixtureChild");
+    shared.text(0x3900, u"UFixtureLeaf");
+    constexpr std::uint32_t leaf = 0x1F00;
+    shared.pointer(classRecords + 40, leaf);
+    shared.pointer(classRecords + 48, leaf);
+    shared.pointer(classRecords + 56, 0x3900);
+    shared.pointer(classRecords + 80, child);
+    shared.pointer(classRecords + 88, child);
+    shared.pointer(classRecords + 96, 0x3800);
+    shared.bytes[batch + 20] = std::byte{3};
+    shared.parameterCall(child, rootParams);
+    shared.cursor = leaf;
+    shared.call(rootConstruct);
+    shared.call(child);
+    shared.emit({0xC3});
+    UsmapGen::Image image(shared);
+    check(image.open().has_value(), "open shared entry fixture");
+    const auto schema = UsmapGen::readReflection(image);
+    const auto inherits = [&](std::string_view name, std::string_view parent) {
+        return schema && std::ranges::any_of(schema->structs, [&](const auto& type) {
+            const auto& names = schema->names.getNames();
+            return names[type.name] == name && type.super < names.size() && names[type.super] == parent;
+        });
+    };
+    check(inherits("FixtureChild", "FixtureRoot"), "shared entry preserves the inlined parent");
+    check(inherits("FixtureLeaf", "FixtureChild"), "later parent wins over its ancestor");
+    Fixture redirected;
+    redirected.bytes.resize(0x7000);
+    redirected.put<std::uint16_t>(0x86, 4);
+    constexpr auto extra = 0x188 + 3 * 40;
+    redirected.put<std::uint32_t>(extra + 8, 0x1000);
+    redirected.put<std::uint32_t>(extra + 12, 0x6000);
+    redirected.put<std::uint32_t>(extra + 16, 0x1000);
+    redirected.put<std::uint32_t>(extra + 20, 0x6000);
+    redirected.put<std::uint32_t>(extra + 36, 0xE0000020);
+    redirected.cursor = construct;
+    redirected.emit({0xE9});
+    redirected.relative(0x6000);
+    redirected.parameterCall(0x6000, params);
+    run(redirected, true, "constructor redirects to another executable section");
+    Fixture opaque = redirected;
+    opaque.bytes[0x6000] = std::byte{0xC3};
+    opaque.bytes[deferred] = std::byte{0xC3};
+    opaque.pointer(structRecords + 40, construct);
+    opaque.pointer(structRecords + 56, nameWide);
+    opaque.bytes[batch + 40] = std::byte{2};
+    run(opaque, true, "redirected batch uses unique package and type match");
+    Fixture duplicateTable = opaque;
+    std::copy_n(duplicateTable.bytes.begin() + params, 64, duplicateTable.bytes.begin() + 0x5600);
+    check(!UsmapGen::generateUsmap(duplicateTable), "duplicateTable redirected parameter tables rejected");
+    opaque.text(packageName, "/Script/Different");
+    check(!UsmapGen::generateUsmap(opaque), "redirected type from a different package rejected");
+    redirected.put<std::uint32_t>(extra + 36, 0xC0000040);
+    run(redirected, false, "constructor cannot redirect into data");
     Fixture absent;
     absent.bytes[deferred] = std::byte{0xC3};
     run(absent, false, "baseline collector control");
