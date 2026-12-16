@@ -125,6 +125,7 @@ std::expected<void, Error> Image::open() {
             data = section;
         std::uint32_t characteristics;
         std::memcpy(&characteristics, entry + 36, sizeof(characteristics));
+        sections.back().executable = (characteristics & sectionExecute) != 0;
         const std::uint32_t access = characteristics & (sectionExecute | sectionWrite);
         const bool initializedData = (characteristics & sectionInitializedData) != 0;
         Section* const first = access == sectionExecute ? &firstExecutable : !initializedData ? nullptr : access == 0 ? &firstReadOnly : access == sectionWrite ? &firstWritable : nullptr;

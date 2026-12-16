@@ -20,6 +20,7 @@ struct Section {
     std::uint32_t virtualSize = 0;
     std::uint32_t fileOffset = 0;
     std::uint32_t fileSize = 0;
+    bool executable = false;
 
     bool contains(std::uint64_t at) const { return at >= address && at < address + virtualSize; }
 };
@@ -39,6 +40,17 @@ public:
     const Section& getData() const { return data; }
     std::uint64_t getEntryPoint() const { return entryPoint; }
     bool isCode(std::uint64_t address) const { return code.contains(address); }
+    bool hasAdditionalCode() const {
+        return std::ranges::any_of(sections, [&](const Section& section) {
+            return section.executable && section.address != code.address && section.fileSize != 0;
+        });
+    }
+    const Section* instructionSection(std::uint64_t address) const {
+        const Section* section = code.contains(address) ? &code : findSection(address);
+        if (!section || (section != &code && !section->executable) || address - section->address >= section->fileSize)
+            return nullptr;
+        return section;
+    }
     bool isData(std::uint64_t address) const { return readOnlyData.contains(address) || data.contains(address); }
     bool isWritableData(std::uint64_t address) const { return data.contains(address); }
     bool isReadOnlyData(std::uint64_t address) const { return readOnlyData.contains(address); }
