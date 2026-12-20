@@ -22,6 +22,12 @@ target_link_libraries(usmapgen-deferred-tests PRIVATE UsmapGen::UsmapGen)
 target_compile_options(usmapgen-deferred-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME deferred-registration COMMAND usmapgen-deferred-tests)
 
+add_executable(usmapgen-android-tests Android.cpp)
+target_link_libraries(usmapgen-android-tests PRIVATE UsmapGen::UsmapGen)
+target_compile_options(usmapgen-android-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME android/arm64-elf COMMAND usmapgen-android-tests)
+set_tests_properties(android/arm64-elf PROPERTIES LABELS Android)
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(USMAPGEN_TEST_EXECUTABLES ${CMAKE_CURRENT_SOURCE_DIR}/Executables CACHE PATH "The download folder of the dedicated server executables")
 set(fetch ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/fetch.py ${USMAPGEN_TEST_EXECUTABLES})

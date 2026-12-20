@@ -653,6 +653,8 @@ std::expected<Versioning, std::string> readVersioning(Image& image, Code& code, 
     std::optional<BuildVersion> build = findBuildVersion(image);
     if (build)
         buildVersion = std::format("{}-CL-{}", build->branch, build->changelist);
+    if (image.isElf())
+        return std::unexpected("Android package and custom versions are unavailable.");
     Versioning versioning;
     std::expected<std::vector<CustomVersion>, std::string> customVersions = readCustomVersions(code, initializers);
     if (!customVersions)

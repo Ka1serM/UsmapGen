@@ -226,6 +226,10 @@
         {
           "type": "build",
           "name": "windows-release"
+        },
+        {
+          "type": "test",
+          "name": "windows-release"
         }
       ]
     },

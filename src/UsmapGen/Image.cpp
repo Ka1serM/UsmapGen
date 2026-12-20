@@ -68,6 +68,9 @@ std::expected<void, Error> Image::open() {
     recentlyUsed.assign(slots, 0);
 
     std::byte header[4];
+    readFile(0, header);
+    if (!std::memcmp(header, "\x7f" "ELF", 4))
+        return openElf();
     readFile(0x3C, header);
     std::uint32_t pe;
     std::memcpy(&pe, header, 4);
@@ -151,6 +154,7 @@ std::expected<void, Error> Image::open() {
 
 //! Default.rc2 writes the engine version into the fixed fields; the displayed version strings are project-defined.
 std::optional<FileVersion> Image::readFileVersion() {
+    if (elf) return readElfVersion();
     if (resourceRva == 0 || resourceSize == 0 || resourceSize > maxResourceSize || base > UINT64_MAX - resourceRva)
         return std::nullopt;
     const std::uint64_t address = base + resourceRva;
@@ -243,7 +247,7 @@ const Section* Image::findSection(const std::uint64_t address) const {
 //! A write copies the page of writable data that it changes, so later reads see the value after static initialization.
 void Image::write(std::uint64_t address, std::span<const std::byte> bytes) {
     while (!bytes.empty()) {
-        if (!data.contains(address)) {
+        if (!isWritableData(address)) {
             fail(std::format("The write at {:#x} is outside the writable data.", address));
             return;
         }
@@ -251,8 +255,9 @@ void Image::write(std::uint64_t address, std::span<const std::byte> bytes) {
         auto [found, inserted] = writtenPageOffsets.try_emplace(page, writtenPages.size());
         if (inserted) {
             writtenPages.resize(writtenPages.size() + writtenPageSize);
-            const std::uint64_t begin = std::max(page * writtenPageSize, data.address);
-            const std::uint64_t end = std::min((page + 1) * writtenPageSize, data.address + data.virtualSize);
+            const auto& segment = elf ? *findSection(address) : data;
+            const std::uint64_t begin = std::max(page * writtenPageSize, segment.address);
+            const std::uint64_t end = std::min((page + 1) * writtenPageSize, segment.address + segment.virtualSize);
             readSections(begin, std::span(writtenPages).subspan(found->second + std::size_t(begin - page * writtenPageSize), std::size_t(end - begin)));
         }
         const std::size_t within = std::size_t(address % writtenPageSize);

@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <initializer_list>
 #include <print>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -100,8 +102,6 @@ public:
             if (minimum.count < minimum.minimum)
                 fail(std::format("The mappings have {} {}, fewer than {}.", minimum.count, minimum.what, minimum.minimum));
         }
-        if (structs.size() != schema.structs.size())
-            fail("Two structs have the same name.");
         if (enums.size() != schema.enums.size())
             fail("Two enums have the same name.");
         for (const UsmapGen::Struct& entry : schema.structs)
@@ -138,21 +138,21 @@ private:
     }
 
     void checkRequired(const RequiredStruct& required) {
-        const auto found = structs.find(required.name);
-        if (found == structs.end()) {
+        const auto [first, last] = structs.equal_range(required.name);
+        if (first == last) {
             fail(std::format("The mappings have no struct {}.", required.name));
             return;
         }
-        const UsmapGen::Struct& entry = *found->second;
-        if (nameOf(entry.super) != required.super)
-            fail(std::format("The super of {} is '{}', not '{}'.", required.name, nameOf(entry.super), required.super));
-        for (const std::string_view property : required.properties) {
-            bool present = false;
-            for (std::uint32_t index = entry.firstProperty; index < entry.firstProperty + entry.propertyCount; index++)
-                present = present || nameOf(schema.properties[index].name) == property;
-            if (!present)
-                fail(std::format("The struct {} has no property {}.", required.name, property));
+        //! Different packages can reuse a short name. One definition must satisfy all requirements.
+        for (auto it = first; it != last; ++it) {
+            const auto& entry = *it->second;
+            if (nameOf(entry.super) != required.super) continue;
+            const auto properties = std::span(schema.properties).subspan(entry.firstProperty, entry.propertyCount);
+            if (std::ranges::all_of(required.properties, [&](std::string_view name) {
+                return std::ranges::any_of(properties, [&](const auto& property) { return nameOf(property.name) == name; });
+            })) return;
         }
+        fail(std::format("No definition of {} has the expected super and properties.", required.name));
     }
 
     void checkRequired(const RequiredEnum& required) {
@@ -172,7 +172,7 @@ private:
     }
 
     const UsmapGen::Schema& schema;
-    std::unordered_map<std::string_view, const UsmapGen::Struct*> structs;
+    std::unordered_multimap<std::string_view, const UsmapGen::Struct*> structs;
     std::unordered_map<std::string_view, const UsmapGen::Enum*> enums;
     int failures = 0;
 };

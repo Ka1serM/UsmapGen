@@ -1,6 +1,6 @@
 # UsmapGen
 
-Generates a `.usmap` mappings file from a Win64 Unreal Engine executable, without running the game.
+Generates a `.usmap` mappings file from a Win64 Unreal Engine executable or an Android ARM64 shared library, without running the game.
 
 - Unreal Engine 4.18 to 5.8
 - Linux, Windows and web builds
@@ -10,10 +10,12 @@ Generates a `.usmap` mappings file from a Win64 Unreal Engine executable, withou
 
 ## Command line
 
-[Download](https://github.com/Ka1serM/UsmapGen/releases/latest), then drag the game executable onto `usmapgen.exe`.
+[Download](https://github.com/Ka1serM/UsmapGen/releases/latest), then drag the game executable (.exe) or library (.so) onto `usmapgen.exe`.
 
 ```sh
 usmapgen Game.exe
+usmapgen libUnreal.so
+usmapgen libUE4.so Game.usmap
 usmapgen Game.exe --compression brotli
 usmapgen C:/Games/Game.exe C:/Mappings/Game.usmap
 ```
@@ -26,6 +28,10 @@ Without an output path, the usmap goes next to the executable. Its name is the b
 | `brotli` | `_br` |
 | `oodle` | `_oo` |
 | `none` | none |
+
+## Android ARM64
+
+Extract `lib/arm64-v8a/libUnreal.so` or `lib/arm64-v8a/libUE4.so` from the APK. For split packages, look in the ARM64 configuration APK inside the XAPK.
 
 ## Library
 
@@ -73,6 +79,6 @@ cmake --workflow --preset linux-release
 
 ## Tests
 
-`linux-release` runs the tests. They download 56 free dedicated servers from Steam (about 2 GB, needs Python 3) and check that each one gives complete mappings.
+The `windows-release` and `linux-release` workflows run all tests. Android tests use synthetic ARM64 libraries. Windows mapping tests require Python 3 and download 56 dedicated binaries from Steam (about 2 GB).
 
 Pull requests need passing tests. Enable GitHub Actions on your fork to run them.
