@@ -240,6 +240,15 @@ private:
     bool isWideName(std::uint64_t address);
     bool isName(std::uint64_t address);
     bool isIdentifier(std::uint64_t address);
+    bool splitEnumerator(std::uint64_t values) {
+        if (!image.isElf() || engine5 || !values) return false;
+        const auto item = image.read<std::uint64_t>(values + 8);
+        if (item < 4096 || !isIdentifier(item)) return false;
+        //! A numeric enum value can also be a valid string address. A qualified name already includes its item.
+        const auto prefix = image.read<std::uint64_t>(values);
+        return image.isReadOnlyData(prefix) && (!image.read<char>(prefix) ||
+               (isIdentifier(prefix) && !image.readUtf8(prefix).contains("::")));
+    }
     void detectLayout();
     std::uint64_t scoreLayout(const Layout& candidate, std::span<const std::uint64_t> sample);
     void detectTypeNumbering();
@@ -305,6 +314,7 @@ private:
 
 //! The CRT startup code, which the entry point calls or jumps to, runs each table of initializers with _initterm(First, Last) or _initterm_e(First, Last).
 std::vector<std::uint64_t> Reflection::findInitializers() {
+    if (image.isElf()) return image.getElfInitializers();
     if (!image.isCode(image.getEntryPoint()))
         return image.hasRelocations() ? findInitializersInReadOnlyData() : findInitializersWithoutRelocations();
     std::vector<std::uint64_t> initializers;
@@ -431,6 +441,14 @@ bool Reflection::isName(const std::uint64_t address) {
 bool Reflection::isIdentifier(const std::uint64_t address) {
     if (!isName(address))
         return false;
+    if (image.isElf()) {
+        for (unsigned i = 1; i < 256 && image.isReadOnlyData(address + i); ++i) {
+            const auto c = image.read<std::uint8_t>(address + i);
+            if (!c) return true;
+            if (c != ':' && !isIdentifierChar(c)) return false;
+        }
+        return false;
+    }
     const std::string text = image.readUtf8(address);
     return std::ranges::all_of(text, [](char c) { return c == ':' || isIdentifierChar(char16_t(c)); });
 }
@@ -512,6 +530,19 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
     const ClassRecordLayout* classLayout = findClassLayout();
     const std::uint8_t structStride = findStructStride();
     if (classLayout == nullptr || structStride == 0) {
+        if (image.isElf()) {
+            for (const auto& batch : batches) {
+                if (!batch.counts[0]) continue;
+                const auto record = batch.arrays[0];
+                if (!image.isCode(image.read<std::uint64_t>(record)) || !image.isCode(image.read<std::uint64_t>(record + 8)))
+                    continue;
+                const auto name = image.read<std::uint64_t>(record + recordName);
+                if (image.isReadOnlyData(name) && !isWideName(name)) {
+                    image.fail(std::format("The ARM64 class record at {:#x} has no readable identifier at {:#x}. Registration names may be protected.", record, name));
+                    return;
+                }
+            }
+        }
         image.fail("The registration records of the classes or structs have an unknown layout.");
         return;
     }
@@ -809,7 +840,11 @@ bool Reflection::isParams(const std::uint64_t params, const ParamsKind kind) {
     switch (kind) {
     case ParamsKind::Package: {
         const std::uint64_t name = field(0);
-        return image.isReadOnlyData(name) && image.readUtf8(name).starts_with(scriptPrefixUtf8);
+        if (!image.isReadOnlyData(name) || !image.isReadOnlyData(name + scriptPrefixUtf8.size()))
+            return false;
+        for (std::size_t i = 0; i < scriptPrefixUtf8.size(); ++i)
+            if (image.read<char>(name + i) != scriptPrefixUtf8[i]) return false;
+        return true;
     }
     case ParamsKind::Struct:
         return image.isCode(field(0)) && codeOrNull(8) && codeOrNull(structOps) && isIdentifier(field(structName));
@@ -822,9 +857,14 @@ bool Reflection::isParams(const std::uint64_t params, const ParamsKind kind) {
         //! An enum without enumerators has no enumerator array; a delegate's FFunctionParams has other data there.
         if (count < 0 || count >= maxEnumerators || (count == 0 ? values != 0 : !image.isData(values)))
             return false;
-        for (std::int64_t i = 0; i < count; i++)
-            if (!isIdentifier(image.read<std::uint64_t>(values + std::uint64_t(i) * enumeratorSize)))
+        const bool split = splitEnumerator(values);
+        for (std::int64_t i = 0; i < count; i++) {
+            const auto entry = values + std::uint64_t(i) * (split ? 24 : enumeratorSize);
+            const auto prefix = image.read<std::uint64_t>(entry);
+            const bool empty = split && image.isReadOnlyData(prefix) && !image.read<char>(prefix);
+            if ((!empty && !isIdentifier(prefix)) || (split && !isIdentifier(image.read<std::uint64_t>(entry + 8))))
                 return false;
+        }
         //! The outer of an enum is its package; the outer of a delegate can be a class.
         return findParams(field(0), ParamsKind::Package) != 0;
     }
@@ -864,6 +904,15 @@ std::uint64_t Reflection::findParams(std::uint64_t function, const ParamsKind ki
         return known->second;
     std::vector<std::uint64_t> found;
     collectParams(function, kind, found);
+    //! Android StaticStruct and StaticEnum pass the constructor in X0 and the type name in X2. The helper itself can reference unrelated tables.
+    if (image.isElf() && found.empty() && (kind == ParamsKind::Struct || kind == ParamsKind::Enum)) {
+        for (const Call& call : code.findCalls(function)) {
+            const auto construct = call.getConstant(0).value_or(0);
+            const auto name = call.getConstant(2).value_or(0);
+            if (image.isCode(construct) && isWideName(name))
+                collectParams(code.followThunks(construct), kind, found);
+        }
+    }
     if (found.empty() && (kind == ParamsKind::Struct || kind == ParamsKind::Enum)) {
         const std::vector<std::uint64_t> callees = code.findReferences(function).code;
         for (const std::uint64_t callee : callees)
@@ -1081,6 +1130,10 @@ std::uint32_t Reflection::readArrayDim(const std::uint64_t property) {
 }
 
 std::span<const std::uint64_t> Reflection::readPointers(const std::uint64_t array, const std::uint32_t count) {
+    if (count > std::max(maxProperties, maxSingletons)) {
+        image.fail("Invalid reflection pointer count.");
+        return {};
+    }
     pointers.resize(count);
     image.read(array, std::as_writable_bytes(std::span(pointers)));
     return pointers;
@@ -1114,11 +1167,17 @@ bool Reflection::readType(const std::uint64_t property, PropertyCursor& cursor, 
             return false;
         }
         const std::uint64_t child = cursor.take();
-        const bool valid = *kind == Kind::Enum ? readKind(child).transform(isNumeric).value_or(false)
-                                               : image.readUtf8(image.read<std::uint64_t>(child + layout->propertyName)).starts_with(parent);
-        if (!valid) {
-            image.fail(std::format("The property {} in {} has an inner property that does not belong to it.", parent, currentOwner));
-            return false;
+        if (*kind == Kind::Enum) {
+            if (!readKind(child).transform(isNumeric).value_or(false)) {
+                image.fail(std::format("The enum property {} in {} has a nonnumeric underlying type.", parent, currentOwner));
+                return false;
+            }
+        } else {
+            const auto inner = image.readUtf8(image.read<std::uint64_t>(child + layout->propertyName));
+            if (!inner.starts_with(parent)) {
+                image.fail(std::format("The inner property {} does not match {} in {}.", inner, parent, currentOwner));
+                return false;
+            }
         }
         if (!readType(child, cursor, depth + 1))
             return false;
@@ -1214,6 +1273,10 @@ void Reflection::collectClasses() {
         if (classOfFunction.contains(construct))
             continue;
         std::string registeredName = image.readUtf16(record.name);
+        if (registeredName.empty()) {
+            image.fail("The class registration has an empty name.");
+            return;
+        }
         const std::uint32_t name = schema.names.add(bodyNameOf(registeredName));
         const std::uint64_t params = findParams(construct, ParamsKind::Class);
         classOfFunction.emplace(construct, classes.size());
@@ -1261,8 +1324,15 @@ std::optional<ClassBodySignature> Reflection::findClassBodySignature() {
     for (const auto& [body, super] : bodies) {
         if (body.target != function)
             continue;
-        const bool early = findClass(body.getConstant(engine4SuperArgument).value_or(0)) == super;
-        const bool late = findClass(body.getConstant(engine425SuperArgument).value_or(0)) == super;
+        const auto matchesSuper = [&](std::size_t position) {
+            const auto getter = body.getConstant(position).value_or(0);
+            if (const auto known = findClass(getter)) return *known == super;
+            //! ARM64 builds can inline a second copy of the super getter. Match its storage just as we do for intrinsic classes.
+            return image.isElf() && image.isCode(getter) &&
+                   findClassOfBody(getter, {function, position}) == super;
+        };
+        const bool early = matchesSuper(engine4SuperArgument);
+        const bool late = matchesSuper(engine425SuperArgument);
         //! A class whose super is also its within class, UObject, shows nothing.
         if (early == late)
             continue;
@@ -1298,6 +1368,20 @@ std::vector<std::size_t> Reflection::findIntrinsicSupers(const std::size_t index
         }
 
         return {*super};
+    }
+
+    //! Android Clang can inline both the intrinsic constructor and its parent's registration. These CoreUObject relationships are fixed. A matching name alone can also identify a notification call.
+    if (image.isElf()) {
+        static constexpr std::pair<std::string_view, std::string_view> parents[] = {
+            {"UDynamicClass", "UClass"}, {"UField", "UObject"}, {"UStruct", "UField"}, {"UScriptStruct", "UStruct"},
+            {"UClass", "UStruct"}, {"UFunction", "UStruct"}, {"UDelegateFunction", "UFunction"},
+            {"USparseDelegateFunction", "UDelegateFunction"}, {"UEnum", "UField"}
+        };
+        for (auto [child, parent] : parents) {
+            if (info.registeredName != child) continue;
+            const auto it = std::ranges::find(classes, parent, &ClassInfo::registeredName);
+            if (it != classes.end()) return {std::size_t(it - classes.begin())};
+        }
     }
 
     const auto construct = findIntrinsicConstruct(info.construct, code.followThunks(info.getter), 0);
@@ -1465,9 +1549,15 @@ void Reflection::readEnum(const TypeRecord& record) {
         return;
     }
     enumerators.clear();
+    const bool split = splitEnumerator(values);
     for (std::int64_t i = 0; i < count; i++) {
-        const std::uint64_t entry = values + std::uint64_t(i) * enumeratorSize;
-        enumerators.push_back({image.readUtf8(image.read<std::uint64_t>(entry)), image.read<std::uint64_t>(entry + 8)});
+        const std::uint64_t entry = values + std::uint64_t(i) * (split ? 24 : enumeratorSize);
+        auto fullName = image.readUtf8(image.read<std::uint64_t>(entry));
+        if (split) {
+            if (!fullName.empty()) fullName += "::";
+            fullName += image.readUtf8(image.read<std::uint64_t>(entry + 8));
+        }
+        enumerators.push_back({std::move(fullName), image.read<std::uint64_t>(entry + (split ? 16 : 8))});
     }
     const bool regular = std::ranges::none_of(enumerators, [](const EnumName& entry) { return entry.full.contains("::"); });
     const auto full = [&](std::string item) { return regular || item.contains("::") ? item : enumName + "::" + item; };
@@ -1495,7 +1585,7 @@ void Reflection::readEnum(const TypeRecord& record) {
 
 std::expected<Schema, Error> Reflection::read() {
     std::vector<std::uint64_t> initializers = findInitializers();
-    const bool additionalCode = image.hasAdditionalCode();
+    const bool additionalCode = !image.isElf() && image.hasAdditionalCode();
     bool redirectedInitializers = false;
 
     if (additionalCode) {
@@ -1544,6 +1634,7 @@ std::expected<Schema, Error> Reflection::read() {
         recoverRedirectedTypes(redirectedInitializers);
 
     collectClasses();
+    if (image.getError()) return std::unexpected(*image.getError());
 
     for (const std::uint64_t registrar : registeredStructs) {
         const std::uint64_t params = findParams(registrar, ParamsKind::Struct);

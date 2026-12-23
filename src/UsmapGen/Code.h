@@ -80,6 +80,7 @@ public:
     std::uint64_t followThunks(std::uint64_t function);
 
 private:
+    Analysis analyzeArm64(std::uint64_t function);
     bool decode(std::uint64_t address);
     std::optional<std::uint64_t> branchTarget(std::uint64_t address) const;
     void traverse(std::uint64_t function);

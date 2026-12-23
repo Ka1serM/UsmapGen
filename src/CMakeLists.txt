@@ -1,4 +1,6 @@
 add_library(UsmapGen STATIC
+    UsmapGen/Arm64.cpp
+    UsmapGen/Elf.cpp
     UsmapGen/Code.cpp
     UsmapGen/Image.cpp
     UsmapGen/Layout.cpp

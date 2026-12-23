@@ -497,6 +497,7 @@ std::span<const Store> Code::findStores(const std::uint64_t function) {
 
 //! An inlined append computes index * 5, loads the array, then writes five qwords at scale 8; separate pointer tracking leaves call/store interpretation unchanged.
 std::vector<std::array<std::uint64_t, 5>> Code::findPointerRecords(const std::uint64_t function) {
+    if (image.isElf()) return {};
     using Registers = std::array<std::optional<std::uint64_t>, registerCount>;
     std::vector<std::array<std::uint64_t, 5>> records;
     //! The cached analysis tells cheaply whether the function has the index * 5 that every append needs.
@@ -649,6 +650,8 @@ const References& Code::findReferences(const std::uint64_t function) {
 const Analysis& Code::analyze(const std::uint64_t function) {
     if (const auto found = analyses.find(function); found != analyses.end())
         return found->second;
+    if (image.isElf())
+        return analyses.emplace(function, analyzeArm64(function)).first->second;
     Analysis analysis;
     std::vector<Call>& calls = analysis.calls;
     std::vector<Store>& stores = analysis.stores;
@@ -795,6 +798,15 @@ const Analysis& Code::analyze(const std::uint64_t function) {
 
 //! A thunk only sets registers to constants, as UE 5.8 StaticClass does with `xor ecx, ecx`, before it jumps on.
 std::uint64_t Code::followThunks(std::uint64_t function) {
+    if (image.isElf()) {
+        for (int i = 0; i < maxThunks && image.isCode(function + 3); ++i) {
+            const auto op = image.read<std::uint32_t>(function);
+            if ((op & 0xfc000000) != 0x14000000)
+                break;
+            function += (std::int32_t(op << 6) >> 4);
+        }
+        return function;
+    }
     for (int thunk = 0; thunk < maxThunks; thunk++) {
         std::uint64_t address = function;
         int setup = 0;

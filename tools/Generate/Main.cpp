@@ -156,7 +156,7 @@ std::filesystem::path findOutput(const std::filesystem::path& executable, const 
 }
 
 int printUsage() {
-    std::println(stderr, "usage: usmapgen <executable> [output.usmap] [--compression zstd|brotli|oodle|none]");
+    std::println(stderr, "usage: usmapgen <executable.exe|library.so> [output.usmap] [--compression zstd|brotli|oodle|none]");
     std::println(stderr, "Drag an executable onto usmapgen to write the .usmap file next to it, named after its build version, such as ++Fortnite+Release-43.10-CL-60118918_zs.usmap.");
     return 2;
 }

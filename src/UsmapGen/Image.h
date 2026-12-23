@@ -21,6 +21,7 @@ struct Section {
     std::uint32_t fileOffset = 0;
     std::uint32_t fileSize = 0;
     bool executable = false;
+    bool writable = false;
 
     bool contains(std::uint64_t at) const { return at >= address && at < address + virtualSize; }
 };
@@ -39,7 +40,10 @@ public:
     const Section& getReadOnlyData() const { return readOnlyData; }
     const Section& getData() const { return data; }
     std::uint64_t getEntryPoint() const { return entryPoint; }
-    bool isCode(std::uint64_t address) const { return code.contains(address); }
+    bool isCode(std::uint64_t address) const { return address && code.contains(address); }
+    bool isElf() const { return elf; }
+    std::uint64_t getStackCheckFailureSlot() const { return stackCheckFailureSlot; }
+    const std::vector<std::uint64_t>& getElfInitializers() const { return elfInitializers; }
     bool hasAdditionalCode() const {
         return std::ranges::any_of(sections, [&](const Section& section) {
             return section.executable && section.address != code.address && section.fileSize != 0;
@@ -51,9 +55,13 @@ public:
             return nullptr;
         return section;
     }
-    bool isData(std::uint64_t address) const { return readOnlyData.contains(address) || data.contains(address); }
-    bool isWritableData(std::uint64_t address) const { return data.contains(address); }
-    bool isReadOnlyData(std::uint64_t address) const { return readOnlyData.contains(address); }
+    bool isData(std::uint64_t address) const { return isReadOnlyData(address) || isWritableData(address); }
+    bool isWritableData(std::uint64_t address) const {
+        if (!elf) return data.contains(address);
+        const auto* segment = findSection(address);
+        return segment && segment->writable;
+    }
+    bool isReadOnlyData(std::uint64_t address) const { return address && readOnlyData.contains(address); }
 
     void read(std::uint64_t address, std::span<std::byte> out);
     template <class T>
@@ -83,6 +91,11 @@ public:
     void fail(std::string message);
 
 private:
+    bool elf = false;
+    std::uint64_t stackCheckFailureSlot = 0;
+    std::vector<std::uint64_t> elfInitializers;
+    std::optional<FileVersion> readElfVersion();
+    std::expected<void, Error> openElf();
     void readFile(std::uint64_t offset, std::span<std::byte> out);
     void readSections(std::uint64_t address, std::span<std::byte> out);
     void applyWrites(std::uint64_t address, std::span<std::byte> out) const;
