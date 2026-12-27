@@ -41,6 +41,7 @@ public:
     const Section& getData() const { return data; }
     std::uint64_t getEntryPoint() const { return entryPoint; }
     bool isCode(std::uint64_t address) const { return address && code.contains(address); }
+    bool hasMovedCode() const { return movedCode; }
     bool isElf() const { return elf; }
     std::uint64_t getStackCheckFailureSlot() const { return stackCheckFailureSlot; }
     const std::vector<std::uint64_t>& getElfInitializers() const { return elfInitializers; }
@@ -92,6 +93,7 @@ public:
 
 private:
     bool elf = false;
+    bool movedCode = false;
     std::uint64_t stackCheckFailureSlot = 0;
     std::vector<std::uint64_t> elfInitializers;
     std::optional<FileVersion> readElfVersion();
