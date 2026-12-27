@@ -118,7 +118,10 @@ std::expected<void, Error> Image::open() {
         const std::string_view name(reinterpret_cast<const char*>(entry), strnlen(reinterpret_cast<const char*>(entry), 8));
         std::uint32_t values[4];
         std::memcpy(values, entry + 8, sizeof(values));
-        const Section section{.address = base + values[1], .virtualSize = values[0], .fileOffset = values[3], .fileSize = values[2]};
+        std::uint32_t characteristics;
+        std::memcpy(&characteristics, entry + 36, sizeof(characteristics));
+        const Section section{.address = base + values[1], .virtualSize = values[0], .fileOffset = values[3], .fileSize = values[2],
+                              .executable = (characteristics & sectionExecute) != 0, .writable = (characteristics & sectionWrite) != 0};
         sections.push_back(section);
         if (name == ".text")
             code = section;
@@ -126,9 +129,6 @@ std::expected<void, Error> Image::open() {
             readOnlyData = section;
         else if (name == ".data")
             data = section;
-        std::uint32_t characteristics;
-        std::memcpy(&characteristics, entry + 36, sizeof(characteristics));
-        sections.back().executable = (characteristics & sectionExecute) != 0;
         const std::uint32_t access = characteristics & (sectionExecute | sectionWrite);
         const bool initializedData = (characteristics & sectionInitializedData) != 0;
         Section* const first = access == sectionExecute ? &firstExecutable : !initializedData ? nullptr : access == 0 ? &firstReadOnly : access == sectionWrite ? &firstWritable : nullptr;
@@ -136,7 +136,9 @@ std::expected<void, Error> Image::open() {
             *first = section;
     }
     //! A protector can rename the sections; the linker still puts code, read-only data and writable data ahead of what the protector adds.
-    if (code.virtualSize == 0)
+    //! A writable .text behind the linker's executable section can belong to the protector itself.
+    movedCode = code.executable && code.writable && firstExecutable.virtualSize != 0 && firstExecutable.address < code.address;
+    if (code.virtualSize == 0 || movedCode)
         code = firstExecutable;
     if (readOnlyData.virtualSize == 0)
         readOnlyData = firstReadOnly;

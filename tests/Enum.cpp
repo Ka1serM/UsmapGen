@@ -243,10 +243,47 @@ void testEnums() {
     check(UsmapGen::enumMaxBehavior(false, engine57) == EnumMaxBehavior::Legacy, "version cannot override an older UHT layout");
 }
 
+//! Denuvo renames the code section and calls its own, writable and further back, .text.
+void testProtectorTextSection() {
+    constexpr std::size_t sections = 0x98 + 240;
+    constexpr std::uint32_t readOnly = 0x40000040;
+    constexpr std::uint32_t execute = 0x60000020;
+    constexpr std::uint32_t writableExecute = 0xE0000020;
+    const auto open = [&](const char* first, std::uint32_t firstAccess, const char* last, std::uint32_t lastAccess) {
+        auto source = imageSource();
+        const auto rename = [&](std::size_t section, const char* name, std::uint32_t access) {
+            std::memset(source.bytes.data() + sections + section * 40, 0, 8);
+            std::memcpy(source.bytes.data() + sections + section * 40, name, std::strlen(name));
+            put(source.bytes, sections + section * 40 + 36, access);
+        };
+        rename(0, first, firstAccess);
+        rename(3, last, lastAccess);
+        return source;
+    };
+    constexpr std::uint64_t linkerCode = 0x140001000;
+    constexpr std::uint64_t lastSection = 0x140004000;
+
+    const auto protectedSource = open(".xcode", execute, ".text", writableExecute);
+    UsmapGen::Image protectedImage(protectedSource);
+    check(bool(protectedImage.open()), "protected PE opens");
+    check(protectedImage.isCode(linkerCode) && !protectedImage.isCode(lastSection), "the renamed section stays the code");
+    check(protectedImage.hasMovedCode() && protectedImage.instructionSection(lastSection) != nullptr, "moved functions can be read");
+
+    const auto plainSource = open(".text", execute, ".rsrc", readOnly);
+    UsmapGen::Image plainImage(plainSource);
+    check(bool(plainImage.open()) && plainImage.isCode(linkerCode), "plain PE opens");
+    check(!plainImage.hasMovedCode() && plainImage.instructionSection(lastSection) == nullptr, "a plain image has no moved code");
+
+    const auto writableSource = open(".text", writableExecute, ".extra", execute);
+    UsmapGen::Image writableImage(writableSource);
+    check(bool(writableImage.open()) && writableImage.isCode(linkerCode) && !writableImage.hasMovedCode(), "a writable .text in front stays the code");
+}
+
 }
 
 int main() {
     testResources();
+    testProtectorTextSection();
     testOptionalResourceIo();
     testEnums();
     std::printf("%d checks, %d failures\n", checks, failures);
